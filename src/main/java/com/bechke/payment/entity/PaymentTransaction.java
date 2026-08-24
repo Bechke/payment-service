@@ -21,6 +21,13 @@ public class PaymentTransaction {
     @Column(name = "user_id", nullable = false)
     private String userId;
 
+    /**
+     * Set only when this is a SUBSCRIPTION_UPGRADE for an organization's plan
+     * rather than the paying user's own personal plan. Null means personal.
+     */
+    @Column(name = "organization_id")
+    private String organizationId;
+
     /** Cached at order creation — needed when publishing Kafka events later */
     @Column(name = "user_email")
     private String userEmail;
@@ -45,6 +52,22 @@ public class PaymentTransaction {
     /** planId (Long as String) when SUBSCRIPTION_UPGRADE; listingId when LISTING_BOOST */
     @Column(name = "entity_id")
     private String entityId;
+
+    /**
+     * Purchased boost length in days (3/7/30). Set when purpose=LISTING_BOOST,
+     * or when purpose=SUBSCRIPTION_UPGRADE and addonBoostListingId is also set
+     * (a boost bought as an add-on alongside a plan purchase, one payment).
+     */
+    @Column(name = "boost_duration_days")
+    private Integer boostDurationDays;
+
+    /**
+     * Set only when purpose=SUBSCRIPTION_UPGRADE and the buyer also chose to
+     * boost this listing in the same purchase. entityId keeps meaning "planId"
+     * for these transactions — this is the add-on's listing, kept separate.
+     */
+    @Column(name = "addon_boost_listing_id")
+    private String addonBoostListingId;
 
     @Column(name = "amount_paise", nullable = false)
     private Long amountPaise;

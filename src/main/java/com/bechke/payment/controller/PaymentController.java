@@ -3,6 +3,7 @@ package com.bechke.payment.controller;
 import com.bechke.payment.dto.*;
 import com.bechke.payment.entity.PaymentTransaction;
 import com.bechke.payment.entity.RefundEntity;
+import com.bechke.payment.entity.SubscriptionPlan;
 import com.bechke.payment.service.PaymentService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -64,6 +65,28 @@ public class PaymentController {
         return ResponseEntity.ok().build();
     }
 
+    // ─── Simulated Payment Completion (dev/test only) ─────────────────────────────
+
+    /**
+     * POST /api/v1/payments/simulate/{orderId}/complete
+     *
+     * Dev/test-only completion path for orders created while razorpay.simulation-enabled
+     * is true (the default — see application.yml, no live Razorpay credentials needed).
+     * Replaces the native Checkout SDK + webhook round-trip: the caller picks the
+     * outcome directly. Returns 409 for a real (non-simulated) order or when
+     * simulation mode is off, 404 if the order doesn't belong to the caller.
+     */
+    @PostMapping("/simulate/{orderId}/complete")
+    @Operation(summary = "Complete a simulated payment — dev/test only, no live Razorpay credentials required")
+    public ResponseEntity<Void> simulateComplete(
+            @PathVariable String orderId,
+            @Valid @RequestBody SimulateCompleteRequest req,
+            @AuthenticationPrincipal Jwt jwt) {
+
+        paymentService.simulateComplete(orderId, req.getOutcome(), jwt.getSubject());
+        return ResponseEntity.ok().build();
+    }
+
     // ─── Transaction Queries ──────────────────────────────────────────────────────
 
     /**
@@ -89,6 +112,36 @@ public class PaymentController {
             @AuthenticationPrincipal Jwt jwt) {
 
         return ResponseEntity.ok(paymentService.getTransaction(transactionId));
+    }
+
+    // ─── Plans ─────────────────────────────────────────────────────────────────────
+
+    /**
+     * GET /api/v1/payments/plans?context=PERSONAL|ORG
+     *
+     * Public (any authenticated user) — powers mobile's plan-upgrade screen.
+     * Same tier names (FREE/BASIC/PREMIUM) in both contexts, different price/limit.
+     */
+    @GetMapping("/plans")
+    @Operation(summary = "List active subscription plans for the given context (PERSONAL or ORG)")
+    public ResponseEntity<List<SubscriptionPlan>> listPlans(
+            @RequestParam(defaultValue = "PERSONAL") String context) {
+        return ResponseEntity.ok(paymentService.getActivePlans(context.toUpperCase()));
+    }
+
+    // ─── Admin transaction queries ────────────────────────────────────────────────
+
+    /**
+     * GET /api/v1/payments/transactions
+     *
+     * Every transaction across all users, newest first. Powers admin-web's refunds page.
+     * (myTransactions above is caller-scoped only — this is the admin equivalent.)
+     */
+    @GetMapping("/transactions")
+    @PreAuthorize("hasRole('ADMIN')")
+    @Operation(summary = "List all transactions across all users (ADMIN)")
+    public ResponseEntity<List<PaymentTransaction>> allTransactions() {
+        return ResponseEntity.ok(paymentService.getAllTransactions());
     }
 
     // ─── Refund Management (ADMIN only) ──────────────────────────────────────────

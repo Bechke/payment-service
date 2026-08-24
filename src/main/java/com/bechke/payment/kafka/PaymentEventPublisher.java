@@ -30,6 +30,11 @@ public class PaymentEventPublisher {
     public void publishTransactionEvent(PaymentTransaction tx, String eventType) {
         boolean isSubscription = tx.getPurpose() == PaymentPurpose.SUBSCRIPTION_UPGRADE;
 
+        // listingId/boostDurationDays carry the boost to apply either way: the
+        // transaction's own purpose (LISTING_BOOST), or an add-on boost bought
+        // alongside a plan purchase (SUBSCRIPTION_UPGRADE + addonBoostListingId).
+        String listingId = isSubscription ? tx.getAddonBoostListingId() : tx.getEntityId();
+
         PaymentEvent event = PaymentEvent.builder()
                 .eventType(eventType)
                 .paymentId(tx.getRazorpayPaymentId())
@@ -37,9 +42,11 @@ public class PaymentEventPublisher {
                 .sellerId(tx.getUserId())
                 .sellerEmail(tx.getUserEmail())
                 .sellerName(tx.getUserName())
+                .organizationId(tx.getOrganizationId())
                 .purpose(tx.getPurpose() != null ? tx.getPurpose().name() : null)
                 .planId(isSubscription ? tx.getEntityId() : null)
-                .listingId(!isSubscription ? tx.getEntityId() : null)
+                .listingId(listingId)
+                .boostDurationDays(listingId != null ? tx.getBoostDurationDays() : null)
                 .amount(tx.getAmountPaise())
                 .currency(tx.getCurrency())
                 .transactionRef(tx.getId() != null ? tx.getId().toString() : null)

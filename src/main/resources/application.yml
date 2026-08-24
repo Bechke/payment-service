@@ -36,10 +36,17 @@ spring:
           jwk-set-uri: ${KEYCLOAK_URL:http://localhost:8080}/realms/bechke-realm/protocol/openid-connect/certs
 
 # ─── Razorpay ─────────────────────────────────────────────────────────────────
+# simulation-enabled: when true (default — matches the placeholder credentials
+# above), order creation and refunds skip the real Razorpay API entirely and
+# issue local order_sim_*/rfnd_sim_* ids instead. Payment completion then goes
+# through POST /payments/simulate/{orderId}/complete rather than a real
+# Checkout + webhook round-trip. Flip to false (and supply real credentials)
+# once live Razorpay keys are available.
 razorpay:
   key-id: ${RAZORPAY_KEY_ID:rzp_test_placeholder}
   key-secret: ${RAZORPAY_KEY_SECRET:placeholder_secret}
   webhook-secret: ${RAZORPAY_WEBHOOK_SECRET:placeholder_webhook_secret}
+  simulation-enabled: ${RAZORPAY_SIMULATION_ENABLED:true}
 
 # ─── Eureka ───────────────────────────────────────────────────────────────────
 eureka:
@@ -61,9 +68,6 @@ management:
   endpoint:
     health:
       show-details: always
-
-# ─── Observability ────────────────────────────────────────────────────────────
-management:
   tracing:
     sampling:
       probability: 1.0

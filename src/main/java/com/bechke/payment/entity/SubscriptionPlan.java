@@ -13,8 +13,13 @@ public class SubscriptionPlan {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column(nullable = false, unique = true)
+    @Column(nullable = false)
     private String name;           // FREE | BASIC | PREMIUM
+
+    /** PERSONAL | ORG — same tier names, different price/limit per context. */
+    @Column(nullable = false)
+    @Builder.Default
+    private String context = "PERSONAL";
 
     @Column(name = "display_name", nullable = false)
     private String displayName;

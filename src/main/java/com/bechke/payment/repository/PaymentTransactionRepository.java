@@ -16,4 +16,7 @@ public interface PaymentTransactionRepository extends JpaRepository<PaymentTrans
     List<PaymentTransaction> findByUserIdOrderByCreatedAtDesc(String userId);
 
     List<PaymentTransaction> findByStatus(TransactionStatus status);
+
+    /** Admin-web's refunds page — every transaction across all users. */
+    List<PaymentTransaction> findAllByOrderByCreatedAtDesc();
 }

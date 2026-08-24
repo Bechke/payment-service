@@ -11,4 +11,12 @@ public class OrderResponse {
     private long   amountPaise;
     private String currency;
     private String transactionRef; // internal DB id for reference
+
+    /**
+     * True when no live Razorpay credentials are configured (razorpay.simulation-enabled).
+     * orderId is a local order_sim_* id in that case — the client must skip the native
+     * Checkout SDK and call POST /payments/simulate/{orderId}/complete instead of the
+     * real verify endpoint.
+     */
+    private boolean simulated;
 }

@@ -9,6 +9,7 @@ import com.bechke.payment.exception.ResourceNotFoundException;
 import com.bechke.payment.kafka.PaymentEventPublisher;
 import com.bechke.payment.repository.PaymentTransactionRepository;
 import com.bechke.payment.repository.RefundRepository;
+import com.bechke.payment.repository.SubscriptionPlanRepository;
 import com.bechke.payment.repository.UserSubscriptionRepository;
 import com.razorpay.RazorpayClient;
 import com.razorpay.RazorpayException;
@@ -32,6 +33,7 @@ public class PaymentService {
     private final PaymentTransactionRepository txRepository;
     private final RefundRepository refundRepository;
     private final UserSubscriptionRepository subscriptionRepository;
+    private final SubscriptionPlanRepository planRepository;
     private final PaymentEventPublisher eventPublisher;
 
     @Value("${razorpay.key-id}")
@@ -40,57 +42,175 @@ public class PaymentService {
     @Value("${razorpay.key-secret}")
     private String razorpayKeySecret;
 
+    /** No live Razorpay credentials configured — see application.yml for details. */
+    @Value("${razorpay.simulation-enabled}")
+    private boolean simulationEnabled;
+
+    private static final String SIMULATED_ORDER_PREFIX  = "order_sim_";
+    private static final String SIMULATED_PAYMENT_PREFIX = "pay_sim_";
+    private static final String SIMULATED_REFUND_PREFIX  = "rfnd_sim_";
+
+    /**
+     * Fixed prices for a listing boost (featured-slot placement), by chosen
+     * duration in days. Not client-settable: OrderRequest.amountPaise is
+     * ignored for LISTING_BOOST so a caller can't buy a boost for an
+     * arbitrary/token amount — the server looks up the price for whichever
+     * duration was requested. search-listing-service's PaymentEventConsumer
+     * sets boostedUntil from this same duration (carried on PaymentEvent).
+     */
+    private static final java.util.Map<Integer, Long> BOOST_PRICE_PAISE_BY_DAYS = java.util.Map.of(
+            3,  9_900L,   // ₹99  / 3 days
+            7,  19_900L,  // ₹199 / 1 week
+            30, 59_900L   // ₹599 / 1 month
+    );
+
+    /** Resolves the amount actually charged for a boost, validating the requested duration. */
+    private long resolveBoostAmountPaise(Integer boostDurationDays) {
+        Long price = boostDurationDays != null ? BOOST_PRICE_PAISE_BY_DAYS.get(boostDurationDays) : null;
+        if (price == null) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.BAD_REQUEST,
+                    "boostDurationDays must be one of " + BOOST_PRICE_PAISE_BY_DAYS.keySet());
+        }
+        return price;
+    }
+
     // ─── Create Order ─────────────────────────────────────────────────────────────
 
     /**
      * Step 1 in the payment flow.
      * Creates a Razorpay order and persists a transaction record with status=CREATED.
      * The returned orderId + keyId is passed to the mobile Razorpay Checkout SDK.
+     *
+     * In simulation mode (no live credentials), the real Orders API call is skipped
+     * and a local order_sim_* id is issued instead — the mobile client is told via
+     * OrderResponse.simulated and completes the flow through simulateComplete()
+     * rather than the native Checkout SDK.
      */
     @Transactional
     public OrderResponse createOrder(OrderRequest req, String userId) {
-        try {
-            JSONObject orderReq = new JSONObject();
-            orderReq.put("amount", req.getAmountPaise());
-            orderReq.put("currency", "INR");
-            orderReq.put("receipt", "rcpt_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16));
-            orderReq.put("notes", new JSONObject()
-                    .put("userId", userId)
-                    .put("purpose", req.getPurpose().name())
-                    .put("entityId", req.getEntityId()));
+        boolean isBoost = req.getPurpose() == PaymentPurpose.LISTING_BOOST;
+        boolean hasAddonBoost = req.getPurpose() == PaymentPurpose.SUBSCRIPTION_UPGRADE
+                && req.getAddonBoostListingId() != null && !req.getAddonBoostListingId().isBlank();
 
-            com.razorpay.Order razorOrder = razorpayClient.orders.create(orderReq);
-            String razorOrderId = razorOrder.get("id");
-
-            // Persist transaction — cache email + name so we can include them in Kafka events
-            // even when the webhook fires after the session has ended.
-            PaymentTransaction tx = PaymentTransaction.builder()
-                    .userId(userId)
-                    .userEmail(req.getUserEmail())
-                    .userName(req.getUserName())
-                    .razorpayOrderId(razorOrderId)
-                    .purpose(req.getPurpose())
-                    .entityId(req.getEntityId())
-                    .amountPaise(req.getAmountPaise())
-                    .currency("INR")
-                    .status(TransactionStatus.CREATED)
-                    .build();
-
-            txRepository.save(tx);
-            log.info("Created Razorpay order {} for user {} purpose={}", razorOrderId, userId, req.getPurpose());
-
-            return OrderResponse.builder()
-                    .orderId(razorOrderId)
-                    .keyId(razorpayKeyId)
-                    .amountPaise(req.getAmountPaise())
-                    .currency("INR")
-                    .transactionRef(tx.getId().toString())
-                    .build();
-
-        } catch (RazorpayException e) {
-            log.error("Razorpay order creation failed: {}", e.getMessage(), e);
-            throw new PaymentException("Failed to create payment order: " + e.getMessage(), e);
+        long amountPaise;
+        if (isBoost) {
+            amountPaise = resolveBoostAmountPaise(req.getBoostDurationDays());
+        } else if (hasAddonBoost) {
+            // Plan price (client-supplied, same as any SUBSCRIPTION_UPGRADE) + the
+            // add-on boost's fixed price for the chosen duration, in one payment.
+            amountPaise = req.getAmountPaise() + resolveBoostAmountPaise(req.getBoostDurationDays());
+        } else {
+            amountPaise = req.getAmountPaise();
         }
+
+        String razorOrderId;
+
+        if (simulationEnabled) {
+            razorOrderId = SIMULATED_ORDER_PREFIX + UUID.randomUUID().toString().replace("-", "");
+            log.info("[SIMULATION] Created local order {} for user {} purpose={} (no live Razorpay credentials)",
+                    razorOrderId, userId, req.getPurpose());
+        } else {
+            try {
+                JSONObject orderReq = new JSONObject();
+                orderReq.put("amount", amountPaise);
+                orderReq.put("currency", "INR");
+                orderReq.put("receipt", "rcpt_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16));
+                JSONObject notes = new JSONObject()
+                        .put("userId", userId)
+                        .put("purpose", req.getPurpose().name())
+                        .put("entityId", req.getEntityId());
+                if (hasAddonBoost) {
+                    notes.put("addonBoostListingId", req.getAddonBoostListingId())
+                         .put("boostDurationDays", req.getBoostDurationDays());
+                }
+                orderReq.put("notes", notes);
+
+                com.razorpay.Order razorOrder = razorpayClient.orders.create(orderReq);
+                razorOrderId = razorOrder.get("id");
+                log.info("Created Razorpay order {} for user {} purpose={}", razorOrderId, userId, req.getPurpose());
+            } catch (RazorpayException e) {
+                log.error("Razorpay order creation failed: {}", e.getMessage(), e);
+                throw new PaymentException("Failed to create payment order: " + e.getMessage(), e);
+            }
+        }
+
+        // Persist transaction — cache email + name so we can include them in Kafka events
+        // even when the webhook fires after the session has ended.
+        PaymentTransaction tx = PaymentTransaction.builder()
+                .userId(userId)
+                .organizationId(req.getOrganizationId())
+                .userEmail(req.getUserEmail())
+                .userName(req.getUserName())
+                .razorpayOrderId(razorOrderId)
+                .purpose(req.getPurpose())
+                .entityId(req.getEntityId())
+                .boostDurationDays((isBoost || hasAddonBoost) ? req.getBoostDurationDays() : null)
+                .addonBoostListingId(hasAddonBoost ? req.getAddonBoostListingId() : null)
+                .amountPaise(amountPaise)
+                .currency("INR")
+                .status(TransactionStatus.CREATED)
+                .build();
+
+        txRepository.save(tx);
+
+        return OrderResponse.builder()
+                .orderId(razorOrderId)
+                .keyId(razorpayKeyId)
+                .amountPaise(amountPaise)
+                .currency("INR")
+                .transactionRef(tx.getId().toString())
+                .simulated(simulationEnabled)
+                .build();
+    }
+
+    // ─── Simulate Payment Completion (dev/test only) ───────────────────────────────
+
+    /**
+     * Completes a simulated order without a real Razorpay checkout or webhook.
+     * Only reachable when simulation mode is on and only for orders created by
+     * createOrder() in that mode — there is no real payment to verify here, so
+     * this must never be wired up for real orders.
+     */
+    @Transactional
+    public void simulateComplete(String orderId, String outcome, String userId) {
+        if (!simulationEnabled) {
+            throw new InvalidStateException(
+                    "Payment simulation is disabled — complete the real Razorpay checkout instead.");
+        }
+        if (orderId == null || !orderId.startsWith(SIMULATED_ORDER_PREFIX)) {
+            throw new InvalidStateException("Not a simulated order: " + orderId);
+        }
+
+        PaymentTransaction tx = txRepository.findByRazorpayOrderId(orderId)
+                .orElseThrow(() -> new ResourceNotFoundException("Order not found: " + orderId));
+
+        // Scope to the caller — a simulated order still shouldn't be completable by
+        // anyone who merely guesses/observes its id.
+        if (!tx.getUserId().equals(userId)) {
+            throw new ResourceNotFoundException("Order not found: " + orderId);
+        }
+
+        if (tx.getStatus() != TransactionStatus.CREATED) {
+            log.info("Simulated order {} already resolved (status={}); skipping.", orderId, tx.getStatus());
+            return;
+        }
+
+        if ("FAILURE".equals(outcome)) {
+            tx.setStatus(TransactionStatus.FAILED);
+            txRepository.save(tx);
+            log.info("[SIMULATION] Payment failed for order {} (user-chosen outcome)", orderId);
+            eventPublisher.publishTransactionEvent(tx, "PAYMENT_FAILED");
+            return;
+        }
+
+        tx.setRazorpayPaymentId(SIMULATED_PAYMENT_PREFIX + UUID.randomUUID().toString().replace("-", ""));
+        tx.setRazorpaySignature("simulated");
+        tx.setStatus(TransactionStatus.CAPTURED);
+        txRepository.save(tx);
+
+        log.info("[SIMULATION] Payment captured for order {} by user {}", orderId, userId);
+        eventPublisher.publishTransactionEvent(tx, "PAYMENT_CAPTURED");
     }
 
     // ─── Verify Payment ───────────────────────────────────────────────────────────
@@ -159,36 +279,44 @@ public class PaymentService {
                             + tx.getAmountPaise() + " paise)");
         }
 
-        try {
-            JSONObject refundReq = new JSONObject();
-            refundReq.put("amount", req.getAmountPaise());
-            refundReq.put("speed", "normal"); // "normal" (5-7 days) or "optimum"
-            refundReq.put("notes", new JSONObject().put("reason", req.getReason()));
+        String razorpayRefundId;
 
-            com.razorpay.Refund razorRefund = razorpayClient.payments.refund(razorpayPaymentId, refundReq);
+        if (simulationEnabled) {
+            razorpayRefundId = SIMULATED_REFUND_PREFIX + UUID.randomUUID().toString().replace("-", "");
+            log.info("[SIMULATION] Created local refund {} for payment {} (no live Razorpay credentials)",
+                    razorpayRefundId, razorpayPaymentId);
+        } else {
+            try {
+                JSONObject refundReq = new JSONObject();
+                refundReq.put("amount", req.getAmountPaise());
+                refundReq.put("speed", "normal"); // "normal" (5-7 days) or "optimum"
+                refundReq.put("notes", new JSONObject().put("reason", req.getReason()));
 
-            RefundEntity refund = RefundEntity.builder()
-                    .transaction(tx)
-                    .razorpayRefundId(razorRefund.get("id"))
-                    .amountPaise(req.getAmountPaise())
-                    .reason(req.getReason())
-                    .status(RefundStatus.INITIATED)
-                    .requestedBy(adminId)
-                    .build();
-            refundRepository.save(refund);
-
-            tx.setStatus(TransactionStatus.REFUND_INITIATED);
-            txRepository.save(tx);
-
-            log.info("Refund {} initiated for payment {} by admin {}", razorRefund.get("id"), razorpayPaymentId, adminId);
-            eventPublisher.publishRefundInitiated(refund);
-
-            return toRefundResponse(refund);
-
-        } catch (RazorpayException e) {
-            log.error("Razorpay refund creation failed for payment {}: {}", razorpayPaymentId, e.getMessage(), e);
-            throw new PaymentException("Failed to initiate refund: " + e.getMessage(), e);
+                com.razorpay.Refund razorRefund = razorpayClient.payments.refund(razorpayPaymentId, refundReq);
+                razorpayRefundId = razorRefund.get("id");
+            } catch (RazorpayException e) {
+                log.error("Razorpay refund creation failed for payment {}: {}", razorpayPaymentId, e.getMessage(), e);
+                throw new PaymentException("Failed to initiate refund: " + e.getMessage(), e);
+            }
         }
+
+        RefundEntity refund = RefundEntity.builder()
+                .transaction(tx)
+                .razorpayRefundId(razorpayRefundId)
+                .amountPaise(req.getAmountPaise())
+                .reason(req.getReason())
+                .status(RefundStatus.INITIATED)
+                .requestedBy(adminId)
+                .build();
+        refundRepository.save(refund);
+
+        tx.setStatus(TransactionStatus.REFUND_INITIATED);
+        txRepository.save(tx);
+
+        log.info("Refund {} initiated for payment {} by admin {}", razorpayRefundId, razorpayPaymentId, adminId);
+        eventPublisher.publishRefundInitiated(refund);
+
+        return toRefundResponse(refund);
     }
 
     // ─── Reject Refund ────────────────────────────────────────────────────────────
@@ -233,6 +361,16 @@ public class PaymentService {
 
     public List<RefundEntity> getRefundsForTransaction(Long transactionId) {
         return refundRepository.findByTransactionId(transactionId);
+    }
+
+    /** Admin-web's refunds page — every transaction across all users, newest first. */
+    public List<PaymentTransaction> getAllTransactions() {
+        return txRepository.findAllByOrderByCreatedAtDesc();
+    }
+
+    /** Mobile's plan-upgrade screen — context is "PERSONAL" or "ORG". */
+    public List<SubscriptionPlan> getActivePlans(String context) {
+        return planRepository.findByActiveTrueAndContextOrderByPricePaiseAsc(context);
     }
 
     // ─── Helper ───────────────────────────────────────────────────────────────────
