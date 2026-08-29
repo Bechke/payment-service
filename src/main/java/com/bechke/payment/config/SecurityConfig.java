@@ -8,9 +8,15 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
-import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter;
 import org.springframework.security.web.SecurityFilterChain;
+
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 @Configuration
 @EnableWebSecurity
@@ -40,17 +46,32 @@ public class SecurityConfig {
     }
 
     /**
-     * Maps Keycloak realm roles (realm_access.roles) to Spring Security GrantedAuthorities
-     * so @PreAuthorize("hasRole('ADMIN')") works out of the box.
+     * Maps Keycloak realm roles (the nested realm_access.roles claim) to Spring
+     * Security GrantedAuthorities so @PreAuthorize("hasRole('ADMIN')") works.
+     *
+     * JwtGrantedAuthoritiesConverter.setAuthoritiesClaimName only supports a
+     * single top-level claim key — "realm_access.roles" is looked up literally
+     * (jwt.getClaim("realm_access.roles")), not as a nested path, so it always
+     * returned null and no admin ever actually got ROLE_ADMIN from this. Every
+     * @PreAuthorize("hasRole('ADMIN')") endpoint here (GET /transactions, the
+     * refund endpoints) has been unconditionally denying every caller — read
+     * realm_access as a map and pull roles out of it directly instead.
      */
     @Bean
     public JwtAuthenticationConverter jwtAuthenticationConverter() {
-        JwtGrantedAuthoritiesConverter converter = new JwtGrantedAuthoritiesConverter();
-        converter.setAuthoritiesClaimName("realm_access.roles");
-        converter.setAuthorityPrefix("ROLE_");
-
         JwtAuthenticationConverter jwtConverter = new JwtAuthenticationConverter();
-        jwtConverter.setJwtGrantedAuthoritiesConverter(converter);
+        jwtConverter.setJwtGrantedAuthoritiesConverter(this::realmRoleAuthorities);
         return jwtConverter;
+    }
+
+    private Collection<GrantedAuthority> realmRoleAuthorities(org.springframework.security.oauth2.jwt.Jwt jwt) {
+        Map<String, Object> realmAccess = jwt.getClaimAsMap("realm_access");
+        Object rolesClaim = realmAccess != null ? realmAccess.get("roles") : null;
+        if (!(rolesClaim instanceof List<?> roles)) {
+            return List.of();
+        }
+        return roles.stream()
+                .map(role -> (GrantedAuthority) new SimpleGrantedAuthority("ROLE_" + role))
+                .collect(Collectors.toList());
     }
 }
